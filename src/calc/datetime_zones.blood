@@ -729,39 +729,68 @@ priv fn dt_local_convert_target(tail_q: str) -> Option<DtZone> {
     dt_zone(std.text.trim(target))
 }
 
-/// UTC probe instant (`wall - local_offset_s`) for an implicit-local zone conversion such as
-/// `"3pm in utc"`, matching how `dt_eval_convert_zone` resolves a named source zone's DST offset.
+/// The source zone of "<time> <zone>" with no target, such as `"5pm pst"`, which converts to local time.
+priv fn dt_bare_source_zone(tail_q: str) -> Option<DtZone> {
+    let end: u64 = if tail_q.len() > 0 && tail_q.byte(tail_q.len() - 1) == '?' { tail_q.len() - 1 } else { tail_q.len() }
+    dt_zone(std.text.trim(tail_q[0..end]))
+}
+
+/// The instant a wall clock minute names today in `zone`, and the zone's offset then.
+priv fn dt_zone_wall_instant(zone: DtZone, minutes: i64, now_s: i64) -> (i64, i64) {
+    let guess: i64 = dt_offset_at(zone, now_s)
+    let wall: i64 = dt_floor_div(now_s + guess, DT_DAY_S) * DT_DAY_S + minutes * 60
+    let off: i64 = dt_offset_at(zone, wall - guess)
+    (wall - off, off)
+}
+
+/// UTC instant whose local offset an implicit-local conversion needs: the wall clock probe
+/// (`wall - local_offset_s`) for `"3pm in utc"`, or the exact moment for `"5pm pst"`.
 priv fn dt_local_convert_epoch_s(q: str, now_s: i64, local_offset_s: i64) -> Option<i64> {
     let c = dt_parse_clock(q) ?? return .None
     let tail_q: str = std.text.trim(q[c.end..q.len()])
     if dt_split_zones(tail_q) is .Some { return .None }
-    if dt_local_convert_target(tail_q) is .None { return .None }
+    if dt_local_convert_target(tail_q) is .None {
+        let from = dt_bare_source_zone(tail_q) ?? return .None
+        let (at, _) = dt_zone_wall_instant(from, c.minutes, now_s)
+        return .Some(at)
+    }
     let day: i64 = dt_floor_div(now_s + local_offset_s, DT_DAY_S)
     let wall: i64 = day * DT_DAY_S + c.minutes * 60
     .Some(wall - local_offset_s)
 }
 
-/// "<time> [<zone>] (in|to|as|->) <zone>": wall-clock moment in another zone (defaults source to Local).
+/// "<time> [<zone>] (in|to|as|->) <zone>" or "<time> <zone>": wall-clock moment in another zone.
+/// A missing source or target is Local.
 priv fn dt_eval_convert_zone(q: str, now_s: i64, local_offset_s: i64, target_offset_s: i64, fmt: LocaleFormat) -> Option<DateTimeAnswer> {
     let c = dt_parse_clock(q) ?? return Option<DateTimeAnswer>.None
     let tail_q: str = std.text.trim(q[c.end..q.len()])
-    let (zones, from_local) = match dt_split_zones(tail_q) {
-        .Some(zp) => (zp, false)
-        .None => {
-            let to = dt_local_convert_target(tail_q) ?? return Option<DateTimeAnswer>.None
-            (DtZonePair { from: DtZone { name: "Local", std_offset_s: local_offset_s, rule: DtRule.Fixed }, to }, true)
+    let local = DtZone { name: "Local", std_offset_s: target_offset_s, rule: DtRule.Fixed }
+    let zones: DtZonePair = match dt_split_zones(tail_q) {
+        .Some(zp) => zp
+        .None => match dt_local_convert_target(tail_q) {
+            .Some(to) => {
+                // "Today" follows the current local offset; the conversion uses the offset at the target.
+                let wall: i64 = dt_floor_div(now_s + local_offset_s, DT_DAY_S) * DT_DAY_S + c.minutes * 60
+                return .Some(dt_zone_answer(local, to, c.minutes, wall - target_offset_s, target_offset_s, fmt))
+            }
+            .None => {
+                let from = dt_bare_source_zone(tail_q) ?? return Option<DateTimeAnswer>.None
+                DtZonePair { from, to: local }
+            }
         }
     }
-    let guess: i64 = dt_offset_at(zones.from, now_s)
-    let day: i64 = dt_floor_div(now_s + guess, DT_DAY_S)
-    let wall: i64 = day * DT_DAY_S + c.minutes * 60
-    let from_off: i64 = if from_local { target_offset_s } else { dt_offset_at(zones.from, wall - guess) }
-    let at: i64 = wall - from_off
-    let to_off: i64 = dt_offset_at(zones.to, at)
+    let (at, from_off) = dt_zone_wall_instant(zones.from, c.minutes, now_s)
+    .Some(dt_zone_answer(zones.from, zones.to, c.minutes, at, from_off, fmt))
+}
+
+/// The card for `minutes` on the clock in `from` (at offset `from_off`), shown in `to`.
+priv fn dt_zone_answer(from: DtZone, to: DtZone, minutes: i64, at: i64, from_off: i64, fmt: LocaleFormat) -> DateTimeAnswer {
+    let day: i64 = dt_floor_div(at + from_off, DT_DAY_S)
+    let to_off: i64 = dt_offset_at(to, at)
     let to_local: i64 = at + to_off
     let shift: i64 = dt_floor_div(to_local, DT_DAY_S) - day
     let mark: str = if shift > 0 { " +${shift}d" } else if shift < 0 { " ${shift}d" } else { "" }
-    let answer: str = "${dt_clock_in(dt_floor_mod(to_local, DT_DAY_S) / 60, fmt)} ${zones.to.name}$mark"
-    let subtitle: str = "${dt_clock_in(c.minutes, fmt)} ${zones.from.name}  →  ${zones.to.name} (${dt_signed_hm(to_off - from_off)})"
-    .Some(DateTimeAnswer { title: answer.clone(), subtitle: subtitle.clone(), copy_text: answer.clone(), category: "Time Zone" })
+    let answer: str = "${dt_clock_in(dt_floor_mod(to_local, DT_DAY_S) / 60, fmt)} ${to.name}$mark"
+    let subtitle: str = "${dt_clock_in(minutes, fmt)} ${from.name}  →  ${to.name} (${dt_signed_hm(to_off - from_off)})"
+    DateTimeAnswer { title: answer.clone(), subtitle: subtitle.clone(), copy_text: answer.clone(), category: "Time Zone" }
 }

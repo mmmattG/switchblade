@@ -251,7 +251,8 @@ test "plain words, bare months, short numbers and near misses are not date answe
     assert dtt_rejects("25:00 utc to jst")
     assert dtt_rejects("13pm pst in est")
     assert dtt_rejects("3pm pst in mars")
-    assert dtt_rejects("3pm pst")
+    assert dtt_rejects("3pm mars")
+    assert dtt_rejects("5 pst")
     assert dtt_rejects("nowhere")
     assert dtt_rejects("now + 5 parsecs")
     assert dtt_rejects("now + days")
@@ -644,4 +645,21 @@ test "date minus a span or date resolves across New Year like before and between
         assert got is .Some(_)
         if got is .Some(a) { assert a.copy_text == want }
     }
+}
+
+test "a time and zone without a target converts to local time" {
+    let perth: i64 = 8 * 3600
+    for q in ["5pm pst", "5:00 pm PST", "17:00 pst", "5pm pst?"] {
+        let a = dtt_at(q, DTT_NOW, perth)
+        assert a.title == "9:00 AM Local +1d"
+        assert a.subtitle == "5:00 PM PST  →  Local (+16h)"
+        assert a.category == "Time Zone"
+    }
+    assert dtt_at("5pm london", DTT_SUMMER, perth).title == "12:00 AM Local +1d"
+    assert dtt_at("5pm pst in perth", DTT_NOW, perth).title == "9:00 AM Perth +1d"
+    // The local offset comes from the converted moment, not from now.
+    let now_s: i64 = 1772928000 // 2026-03-08T00:00:00Z, hours before US clocks go forward
+    assert dt_target_epoch_s("10pm awst", now_s, -5 * 3600) == .Some(1772978400)
+    let a = eval_datetime_with_target("10pm awst", now_s, -5 * 3600, .Some(-4 * 3600))
+    assert a is .Some(DateTimeAnswer { title: "10:00 AM Local", .. })
 }
